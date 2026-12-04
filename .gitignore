@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 venv/
 gmaps_chrome_profile/
+drivers/
 leads_backup.csv
 ~$*.xlsx
 *.log

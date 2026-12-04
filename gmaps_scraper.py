@@ -7,10 +7,17 @@ Website, Running Ads, Google Maps URL, Profile Active, and Status.
 
 from __future__ import annotations
 
+import ctypes
+import io
+import json
 import os
 import random
 import re
+import ssl
 import time
+import urllib.request
+import zipfile
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -20,6 +27,7 @@ from selenium import webdriver
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
     NoSuchElementException,
+    SessionNotCreatedException,
     StaleElementReferenceException,
     TimeoutException,
     WebDriverException,
@@ -77,10 +85,118 @@ def _find_browser_binary(custom_path: str = "") -> Optional[str]:
     return None
 
 
+def _get_windows_file_version(binary_path: str) -> Optional[str]:
+    """Read the PE FileVersion of a Windows executable without spawning subprocesses."""
+    if os.name != "nt" or not binary_path or not os.path.isfile(binary_path):
+        return None
+    try:
+        ver_dll = ctypes.windll.version
+        size = ver_dll.GetFileVersionInfoSizeW(binary_path, None)
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not ver_dll.GetFileVersionInfoW(binary_path, 0, size, buf):
+            return None
+        p_info = ctypes.c_void_p()
+        length = wintypes.UINT()
+        if not ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(p_info), ctypes.byref(length)):
+            return None
+
+        class _VSFixedFileInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", wintypes.DWORD),
+                ("dwStrucVersion", wintypes.DWORD),
+                ("dwFileVersionMS", wintypes.DWORD),
+                ("dwFileVersionLS", wintypes.DWORD),
+            ]
+
+        ffi = ctypes.cast(p_info, ctypes.POINTER(_VSFixedFileInfo)).contents
+        return (
+            f"{ffi.dwFileVersionMS >> 16}."
+            f"{ffi.dwFileVersionMS & 0xFFFF}."
+            f"{ffi.dwFileVersionLS >> 16}."
+            f"{ffi.dwFileVersionLS & 0xFFFF}"
+        )
+    except Exception:
+        return None
+
+
+def _parse_major_version(version_str: Optional[str]) -> Optional[int]:
+    if not version_str:
+        return None
+    m = re.match(r"(\d+)\.", version_str.strip())
+    return int(m.group(1)) if m else None
+
+
+def _get_ssl_context() -> Optional[ssl.SSLContext]:
+    try:
+        import certifi  # type: ignore
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return None
+
+
+def _download_matching_chromedriver(major_version: int, drivers_dir: Path) -> Optional[Path]:
+    """Download and cache the exact Windows chromedriver.exe for a Chrome milestone."""
+    drivers_dir.mkdir(parents=True, exist_ok=True)
+    cached_exe = drivers_dir / f"chromedriver_{major_version}.exe"
+    if cached_exe.is_file():
+        return cached_exe
+
+    ssl_ctx = _get_ssl_context()
+    print(f"[INFO] Downloading matching ChromeDriver for Chrome {major_version}...")
+    try:
+        if major_version <= 114:
+            release_url = f"https://chromedriver.storage.googleapis.com/LATEST_RELEASE_{major_version}"
+            with urllib.request.urlopen(release_url, timeout=20, context=ssl_ctx) as resp:
+                driver_ver = resp.read().decode("utf-8").strip()
+            zip_url = f"https://chromedriver.storage.googleapis.com/{driver_ver}/chromedriver_win32.zip"
+        else:
+            cft_url = (
+                "https://googlechromelabs.github.io/chrome-for-testing/"
+                "latest-versions-per-milestone-with-downloads.json"
+            )
+            with urllib.request.urlopen(cft_url, timeout=25, context=ssl_ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            milestone = data.get("milestones", {}).get(str(major_version), {})
+            downloads = milestone.get("downloads", {}).get("chromedriver", [])
+            zip_url = ""
+            for preferred_platform in ("win32", "win64"):
+                for item in downloads:
+                    if item.get("platform") == preferred_platform:
+                        zip_url = item.get("url", "")
+                        break
+                if zip_url:
+                    break
+            if not zip_url:
+                return None
+
+        with urllib.request.urlopen(zip_url, timeout=60, context=ssl_ctx) as resp:
+            zip_bytes = resp.read()
+
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            exe_member = next(
+                (name for name in zf.namelist() if name.lower().endswith("chromedriver.exe")),
+                None,
+            )
+            if not exe_member:
+                return None
+            with zf.open(exe_member) as src, open(cached_exe, "wb") as dst:
+                dst.write(src.read())
+
+        print(f"[OK] Saved matching ChromeDriver: {cached_exe}")
+        return cached_exe
+    except Exception as exc:
+        print(f"[WARN] Auto-download of ChromeDriver {major_version} failed: {exc}")
+        return None
+
+
 def create_driver(profile_dir: Path, config: ScraperConfig) -> webdriver.Chrome:
-    """Launch Chrome / Supermium WebDriver with Windows 7-safe flags."""
+    """Launch Chrome / Supermium WebDriver with Windows 7-safe flags and auto-driver matching."""
     profile_dir.mkdir(parents=True, exist_ok=True)
     _cleanup_profile_locks(profile_dir)
+    drivers_dir = profile_dir.parent / "drivers"
 
     options = webdriver.ChromeOptions()
     options.add_argument(f"--user-data-dir={profile_dir}")
@@ -99,15 +215,45 @@ def create_driver(profile_dir: Path, config: ScraperConfig) -> webdriver.Chrome:
         options.add_argument("--headless=new")
 
     binary = _find_browser_binary(config.custom_chrome_path)
+    detected_major: Optional[int] = None
     if binary:
         options.binary_location = binary
-        print(f"[INFO] Using browser binary: {binary}")
+        version_str = _get_windows_file_version(binary)
+        detected_major = _parse_major_version(version_str)
+        ver_label = f" (v{version_str})" if version_str else ""
+        print(f"[INFO] Using browser binary: {binary}{ver_label}")
 
+    driver_exe: Optional[Path] = None
     if config.custom_chromedriver_path and os.path.isfile(config.custom_chromedriver_path):
-        service = Service(executable_path=config.custom_chromedriver_path)
-        driver = webdriver.Chrome(service=service, options=options)
+        driver_exe = Path(config.custom_chromedriver_path)
+    elif detected_major is not None and detected_major <= 114:
+        # Legacy Chrome (e.g. Chrome 109 on Windows 7) needs an explicit <=114 ChromeDriver
+        driver_exe = _download_matching_chromedriver(detected_major, drivers_dir)
+
+    if driver_exe:
+        print(f"[INFO] Using ChromeDriver: {driver_exe}")
+        driver = webdriver.Chrome(service=Service(executable_path=str(driver_exe)), options=options)
     else:
-        driver = webdriver.Chrome(options=options)
+        try:
+            driver = webdriver.Chrome(options=options)
+        except SessionNotCreatedException as exc:
+            # Recover automatically if Selenium picked a mismatched ChromeDriver (e.g. 114 vs 109)
+            m = re.search(r"Current browser version is (\d+)\.", str(exc))
+            fallback_major = int(m.group(1)) if m else detected_major
+            if fallback_major is None:
+                raise
+            print(
+                f"[WARN] ChromeDriver version mismatch detected for Chrome {fallback_major}. "
+                "Fetching matching driver automatically..."
+            )
+            matched_exe = _download_matching_chromedriver(fallback_major, drivers_dir)
+            if not matched_exe:
+                raise
+            _cleanup_profile_locks(profile_dir)
+            driver = webdriver.Chrome(
+                service=Service(executable_path=str(matched_exe)),
+                options=options,
+            )
 
     driver.set_page_load_timeout(config.page_load_timeout_seconds)
 
