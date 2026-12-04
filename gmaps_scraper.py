@@ -414,61 +414,31 @@ def _open_candidate_detail(
     driver: webdriver.Chrome,
     candidate: Dict[str, object],
     previous_heading: str,
-    timeout: int = 12,
+    timeout: int = 18,
 ) -> bool:
-    """Click the card in the feed (faster) or navigate directly to its URL."""
+    """Open the place detail page directly via its Google Maps URL and wait for details."""
     target_href = str(candidate["href"])
-    target_title = str(candidate["title"])
+    driver.get(target_href)
 
-    clicked = False
-    try:
-        links = driver.find_elements(By.CSS_SELECTOR, 'div[role="feed"] a.hfpxzc')
-        for link in links:
-            if (link.get_attribute("href") or "").strip() == target_href:
-                driver.execute_script(
-                    "arguments[0].scrollIntoView({block:'center',inline:'nearest'});", link
-                )
-                time.sleep(0.2)
-                try:
-                    link.click()
-                except ElementClickInterceptedException:
-                    driver.execute_script("arguments[0].click();", link)
-                clicked = True
-                break
-    except Exception:
-        clicked = False
-
-    if not clicked:
-        driver.get(target_href)
-
-    def _panel_loaded(drv):
-        for selector in ("div[role='main'] h1.DUwDvf", "h1.DUwDvf", "div[role='main'] h1"):
-            els = drv.find_elements(By.CSS_SELECTOR, selector)
-            for el in els:
-                txt = (el.text or "").strip()
-                if txt and (
-                    not clicked
-                    or txt != previous_heading
-                    or (target_title and txt.lower() == target_title.lower())
-                ):
-                    return True
-        return False
+    def _detail_panel_ready(drv):
+        headings = drv.find_elements(By.CSS_SELECTOR, "h1.DUwDvf")
+        has_title = any((h.text or "").strip() for h in headings)
+        if not has_title:
+            return False
+        # Wait until key place details or action items render too (not just header shell)
+        has_details = (
+            len(drv.find_elements(By.CSS_SELECTOR, "[data-item-id]")) > 0
+            or len(drv.find_elements(By.CSS_SELECTOR, "div.F7nice")) > 0
+        )
+        return has_details
 
     try:
-        WebDriverWait(driver, timeout, poll_frequency=0.35).until(_panel_loaded)
+        WebDriverWait(driver, timeout, poll_frequency=0.35).until(_detail_panel_ready)
         return True
     except TimeoutException:
-        if clicked:
-            # Fallback to direct navigation if clicking in feed timed out
-            driver.get(target_href)
-            try:
-                WebDriverWait(driver, timeout, poll_frequency=0.35).until(
-                    lambda d: len(d.find_elements(By.CSS_SELECTOR, "h1.DUwDvf, div[role='main'] h1")) > 0
-                )
-                return True
-            except TimeoutException:
-                return False
-        return False
+        # Fallback: accept page if at least h1.DUwDvf is present
+        headings = driver.find_elements(By.CSS_SELECTOR, "h1.DUwDvf")
+        return any((h.text or "").strip() for h in headings)
 
 
 def _extract_text_first(root, selectors: List[str]) -> str:
@@ -535,6 +505,25 @@ def _detect_profile_active(main_el) -> str:
     return "Active"
 
 
+def _strip_icon_chars(text: str) -> str:
+    """Remove Google Material icon Private Use Area glyphs from button text."""
+    cleaned = re.sub(r"[\ue000-\uf8ff]", "", text or "")
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    return " ".join(lines).strip()
+
+
+def _find_place_main_container(driver: webdriver.Chrome):
+    """Return the div[role='main'] belonging to the place detail panel (not the Results list)."""
+    mains = driver.find_elements(By.CSS_SELECTOR, 'div[role="main"]')
+    for m in mains:
+        if m.find_elements(By.CSS_SELECTOR, "h1.DUwDvf"):
+            return m
+    for m in mains:
+        if m.get_attribute("aria-label"):
+            return m
+    return mains[0] if mains else driver.find_element(By.TAG_NAME, "body")
+
+
 def _extract_place_details(
     driver: webdriver.Chrome,
     city: str,
@@ -544,10 +533,7 @@ def _extract_place_details(
     fallback_title: str,
 ) -> Dict[str, object]:
     """Extract all SmartEdge lead fields from the currently open place detail panel."""
-    try:
-        main_el = driver.find_element(By.CSS_SELECTOR, 'div[role="main"]')
-    except NoSuchElementException:
-        main_el = driver.find_element(By.TAG_NAME, "body")
+    main_el = _find_place_main_container(driver)
 
     business_name = _extract_text_first(main_el, ["h1.DUwDvf", "h1"]) or fallback_title
 
@@ -563,6 +549,8 @@ def _extract_place_details(
             if not phone:
                 aria = phone_btns[0].get_attribute("aria-label") or ""
                 phone = aria.replace("Phone:", "").strip()
+            if not phone:
+                phone = _strip_icon_chars(phone_btns[0].text)
     except Exception:
         pass
 
@@ -575,6 +563,8 @@ def _extract_place_details(
             if not address:
                 aria = addr_btns[0].get_attribute("aria-label") or ""
                 address = aria.replace("Address:", "").strip()
+            if not address:
+                address = _strip_icon_chars(addr_btns[0].text)
     except Exception:
         pass
 
@@ -587,7 +577,9 @@ def _extract_place_details(
         else:
             web_btns = main_el.find_elements(By.CSS_SELECTOR, 'button[data-item-id="authority"]')
             if web_btns:
-                website = _extract_text_first(web_btns[0], [".Io6YTe"])
+                website = _extract_text_first(web_btns[0], [".Io6YTe"]) or _strip_icon_chars(
+                    web_btns[0].text
+                )
     except Exception:
         pass
 
