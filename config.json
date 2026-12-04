@@ -1,0 +1,13 @@
+{
+  "excel_file": "smartedge_leads.xlsx",
+  "backup_csv_file": "leads_backup.csv",
+  "default_max_results": 25,
+  "min_delay_seconds": 1.8,
+  "max_delay_seconds": 3.5,
+  "scroll_pause_seconds": 2.0,
+  "page_load_timeout_seconds": 30,
+  "headless": false,
+  "skip_duplicates": true,
+  "custom_chrome_path": "",
+  "custom_chromedriver_path": ""
+}

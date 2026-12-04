@@ -1,0 +1,5 @@
+# SmartEdge Google Maps Lead Bot Dependencies
+# Compatible with Python 3.8.10 on Windows 7 (and Python 3.8 - 3.14 on Win 10/11)
+
+openpyxl>=3.0.0,<3.2.0
+selenium>=4.10.0,<4.28.0
